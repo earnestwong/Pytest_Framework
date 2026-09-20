@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-串联两个脚本，自动批量补采全部 23 家店铺最近 60 天的差评（含商家回复及回复日期）：
+串联两个脚本，自动批量补采全部 47 家店铺最近 30 天的差评（含商家回复及回复日期）：
   1. 店铺导航:  nav_search_negative.navigate_to_negative_list(kw)
               从首页搜索并进入目标店铺的「差评」列表顶部
-  2. 增量采集:  子进程运行 collect_native_incr.py --cutoff-days 60
-              从差评列表顶部往下采集，遇到 review_date < 今天-60天 的旧评论即停止，
+  2. 增量采集:  子进程运行 collect_native_incr.py --cutoff-days 30
+              从差评列表顶部往下采集，遇到 review_date < 今天-30天 的旧评论即停止，
               按 hash 去重入库 store_reviews_negative，并输出 CSV/JSON。
 
 单店失败不中断整批，继续下一家；校验码时暂停等待人工处理。
@@ -54,13 +54,13 @@ def _load_shops():
 # (org_code补零, store_name, 搜索关键词 kw)——唯一数据源 stores_config.json
 SHOPS = _load_shops()
 
-CUTOFF_DAYS = 60                         # 采集最近 60 天差评(边界=今天-60天)
+CUTOFF_DAYS = 30                         # 采集最近 30 天差评(边界=今天-30天)
 CAPTURE_SCRIPT = os.path.join(BASE, "collect_native_incr.py")
 OUT_CSV = os.path.join(BASE, "_negative_incr_all_results.csv")
 
 
 def run_capture(org_code: str, shop_name: str) -> tuple:
-    """子进程运行 collect_native_incr.py 采集该店最近 60 天差评。
+    """子进程运行 collect_native_incr.py 采集该店最近 30 天差评。
     脚本自身具备增量停止/去重入库/CSV/JSON 输出。返回 (成功?, 备注)。"""
     cmd = [sys.executable, "-u", CAPTURE_SCRIPT,
            "--shop", shop_name, "--org-code", org_code,
@@ -115,7 +115,7 @@ def main():
             else:
                 continue
 
-        # --- 2. 采集最近 60 天差评(子进程) ---
+        # --- 2. 采集最近 30 天差评(子进程) ---
         print(f"  >>> 开始采集 {name} 最近 {CUTOFF_DAYS} 天差评...", flush=True)
         ok, note = run_capture(org, name)
         status = "DONE" if ok else "CAP_FAIL"
