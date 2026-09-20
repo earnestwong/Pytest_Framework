@@ -4,23 +4,35 @@
 用法: py _store_nav_run.py <org> [tag_keyword]
 若省略 tag_keyword,则尝试按 org 对照预置标签。
 """
-import sys, os, time
+import sys, os, time, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from utils.adb_helper import ADBHelper
 from _capture_fengyu import to_neg_list, adb as fadb, w, h, db_cfg
 from _batch_capture import run_capture
 from _batch_targets import parse_missing
-from _test_nav_all import load_stores_config
 
 ADB = r"C:\Program Files\Netease\MuMu\nx_main\adb.exe"
 adb = fadb
 HIST_WORDS = {"历史搜索", "搜索发现"}
+_STORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stores_config.json")
+
+
+def _load_stores():
+    """读取 stores_config.json,返回记录列表;缺失/解析失败返回空列表。"""
+    if not os.path.exists(_STORES_PATH):
+        return []
+    try:
+        with open(_STORES_PATH, "r", encoding="utf-8") as f:
+            return json.load(f).get("stores", [])
+    except Exception:
+        return []
+
 
 # org(补零后) -> 历史/发现标签页上可点击的门店标签文本。
 # 从权威参数表 stores_config.json 的 tag 字段构造;tag 缺失时回退 store_name。
 def _build_tag_by_org():
     tagmap = {}
-    for s in load_stores_config():
+    for s in _load_stores():
         oc = str(s.get("org_code", "")).strip()
         if not oc:
             continue
