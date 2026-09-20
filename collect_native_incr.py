@@ -41,6 +41,31 @@ from utils.db_sync import ReviewDBSync
 
 # 配置文件路径(与本脚本同目录)
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dianping_config.json")
+# 权威店铺参数表(org_code -> store_name)。唯一数据源,见 stores_config.json
+STORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stores_config.json")
+
+
+def load_stores() -> dict:
+    """加载 stores_config.json 权威店铺表,返回 {org_code: store_name}。
+    为兼容库内带前导零编码(如 0501)与表内原始编码(501),每个条目同时登记
+    '原始'与'补一个前导0'两种 key,无论命令行传哪种都能命中对应 store_name。
+    文件缺失/解析失败时返回空 dict,不影响仅传 --shop 的调用。"""
+    mapping = {}
+    if not os.path.exists(STORES_PATH):
+        return mapping
+    try:
+        with open(STORES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for s in data.get("stores", []):
+            oc = str(s.get("org_code", "")).strip()
+            sn = (s.get("store_name") or "").strip()
+            if oc and sn:
+                mapping[oc] = sn
+                if not oc.startswith("0"):
+                    mapping["0" + oc] = sn
+    except Exception as e:
+        print(f"[配置] 读取 {STORES_PATH} 失败({e}),店铺表不可用")
+    return mapping
 
 
 def load_config() -> dict:
@@ -69,7 +94,7 @@ def load_config() -> dict:
 def parse_args():
     cfg = load_config()
     p = argparse.ArgumentParser(description="大众点评差评采集 - 原生文本直读")
-    p.add_argument("--shop", required=True, help="店铺名(必填,用于报告文件名 + store_name 列)")
+    p.add_argument("--shop", default=None, help="店铺名(可省略;未传时从 stores_config.json 按 --org-code 查表自动带出)")
     p.add_argument("--org-code", required=True, dest="org_code",
                    help="机构编码(必填,写入 org_code 列,与 store_name 一致)")
     p.add_argument("--scroll", type=int, default=cfg["scroll"],
@@ -99,8 +124,16 @@ def parse_args():
 def main():
     args = parse_args()
     # 去除命令行参数首尾可能误带的引号(如 --org-code "080501" 不影响,但 "080501" 会带引号)
-    args.shop = args.shop.strip().strip('"').strip("'")
+    args.shop = (args.shop or "").strip().strip('"').strip("'")
     args.org_code = args.org_code.strip().strip('"').strip("'")
+    # --shop 未传时,从权威店铺表 stores_config.json 按 org_code 查表带出 store_name
+    if not args.shop:
+        _sn = load_stores().get(args.org_code, "")
+        if _sn:
+            args.shop = _sn
+            print(f"[参数表] org_code={args.org_code} 查表得 store_name='{_sn}'")
+        else:
+            sys.exit(f"错误: 未传 --shop,且 stores_config.json 中无 org_code={args.org_code} 的店铺名,请用 --shop 显式指定")
 
     # 初始化(原生通道无需 OCR)
     # 设备地址留空=USB 真机(直连,无需 adb connect);填 IP:Port=模拟器(需 adb connect)
