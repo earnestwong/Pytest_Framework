@@ -19,11 +19,40 @@ import os
 import csv
 import time
 import subprocess
+import json
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
-from _test_nav_all import SHOPS          # 23 家店铺清单 (org_code, store_name, kw)
+_STORES_PATH = os.path.join(BASE, "stores_config.json")
+
+
+def _load_shops():
+    """从权威参数表 stores_config.json 读取店铺清单,返回 (org_code补零, store_name, kw) 列表。
+    不再依赖 _test_nav_all(该文件被 .gitignore 忽略,跨环境会 ImportError)。"""
+    shops = []
+    if not os.path.exists(_STORES_PATH):
+        print(f"[参数表] {_STORES_PATH} 不存在", file=sys.stderr)
+        return shops
+    try:
+        with open(_STORES_PATH, "r", encoding="utf-8") as f:
+            stores = json.load(f).get("stores", [])
+    except Exception as e:
+        print(f"[参数表] 读取 {_STORES_PATH} 失败: {e}", file=sys.stderr)
+        return shops
+    for s in stores:
+        oc = str(s.get("org_code", "")).strip()
+        name = (s.get("store_name") or "").strip()
+        if not oc or not name:
+            continue
+        oc_norm = ("0" + oc) if not oc.startswith("0") else oc
+        kw = (s.get("kw") or "").strip() or name
+        shops.append((oc_norm, name, kw))
+    return shops
+
+
+# (org_code补零, store_name, 搜索关键词 kw)——唯一数据源 stores_config.json
+SHOPS = _load_shops()
 
 CUTOFF_DAYS = 60                         # 采集最近 60 天差评(边界=今天-60天)
 CAPTURE_SCRIPT = os.path.join(BASE, "collect_native_incr.py")

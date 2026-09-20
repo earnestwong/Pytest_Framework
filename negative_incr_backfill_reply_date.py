@@ -27,15 +27,36 @@ import re
 import time
 import glob
 import csv
+import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import nav_search_negative as nav
 from utils.review_parser import ReviewParser
 from utils.csv_exporter import CSVExporter
-from _test_nav_all import SHOPS  # (org_code, store_name, kw)
 
 import pymysql
+
+STORES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stores_config.json")
+
+
+def load_org_kw():
+    """从权威参数表 stores_config.json 构建 {org_code补零: kw}。
+    kw 缺失时回退 store_name。不再依赖被 .gitignore 忽略的 _test_nav_all。"""
+    _kw = {}
+    try:
+        with open(STORES_PATH, encoding="utf-8") as f:
+            stores = json.load(f).get("stores", [])
+    except Exception:
+        return _kw
+    for s in stores:
+        oc = str(s.get("org_code", "")).strip()
+        name = (s.get("store_name") or "").strip()
+        if not oc or not name:
+            continue
+        oc_norm = ("0" + oc) if not oc.startswith("0") else oc
+        _kw[oc_norm] = (s.get("kw") or "").strip() or name
+    return _kw
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dianping_config.json")
 DAY = "20260908"
@@ -422,7 +443,7 @@ def main():
         return
 
     # org -> kw
-    org_kw = {o: kw for o, _, kw in SHOPS}
+    org_kw = load_org_kw()
     # 按 org 分组
     by_org = {}
     for t in targets:
