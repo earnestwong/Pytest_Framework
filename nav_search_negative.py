@@ -7,6 +7,8 @@ import sys
 import os
 import re
 import time
+import subprocess
+import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from utils.adb_helper import ADBHelper
 
@@ -86,18 +88,34 @@ def _ensure_dumpable():
             continue
     return _dump()
 
-def _ensure_dumpable_detail():
+def _ensure_dumpable_detail(scroll: bool = True):
     """详情页稳定取 UI XML。
     详情页存在优惠/促销banner(神券/代金券/到店套餐抢购区)及『秒杀』倒计时等
     持续动画块时, dump 无法进入 idle(与结果页同因)。而这些动画块一定位于页面的
     某个滚动位置, 持续受控小幅下滑即可把它们滚出视口恢复 idle——因此每家店铺
     最终都必然能 dump 成功, 只需循环下滑直到成功, 而非固定下滑固定距离。
     每次下滑约 DETAIL_PRE_SCROLL px, 最多 DETAIL_MAX_SCROLL_TRIES 次; 下滑中越
-    过动画块后『评价 (N)』tab 吸顶仍可点击, 恢复位置不影响后续进评价/切差评。"""
+    过动画块后『评价 (N)』tab 吸顶仍可点击, 恢复位置不影响后续进评价/切差评。
+
+    :param scroll: 是否允许下滑兜底。WebView 内嵌评价模块的店铺(如古今内衣/珠宝)
+        其『查看全部』入口与独立列表的『最新/中评/差评』筛选行都在页面顶部, 下滑
+        会把这些关键入口滚出视口导致无法点击/判定, 此时必须静止原地重试 dump
+        (动画有切换间隙, 短等即恢复), 而不允许下滑。接收候选/判定列表时传 False。"""
     try:
         return _dump(tries=1, inner=1)
     except RuntimeError:
-        pass
+        if not scroll:
+            # 静止模式: 不滑动, 长间隔耐心重试。内嵌评价模块(如古今内衣)含视频
+            # 缩略图/轮播等持续小动画, dump_ui 常无法 idle; 但动画有切换间隙,
+            # 间隔1s重试即可在间隙抓取。受控总时长上限40s(见project_memory:
+            # WebView店dump重试设总时长上限, 超时判NAV_FAIL跳过防单店卡死)。
+            deadline = time.time() + 40.0
+            while time.time() < deadline:
+                try:
+                    return adb.dump_ui(retries=1)
+                except RuntimeError:
+                    time.sleep(1.0)
+            raise RuntimeError("评价模块静止 dump 耗时超40s(持续动画)")
     for _ in range(DETAIL_MAX_SCROLL_TRIES):
         adb.shell(f"input swipe {w // 2} {int(h * 0.72)} "
                   f"{w // 2} {int(h * 0.72) - DETAIL_PRE_SCROLL} 1200")
@@ -108,16 +126,131 @@ def _ensure_dumpable_detail():
             continue
     return _dump()
 
+def _screencap(path: str) -> bool:
+    """exec-out screencap 截图到本地文件。返回是否成功。"""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "wb") as f:
+            subprocess.run([ADB_PATH, "exec-out", "screencap", "-p"],
+                           stdout=f, shell=False, timeout=20)
+        return os.path.getsize(path) > 0
+    except Exception:
+        return False
+
+def _pixel_find_view_all():
+    """截图像素定位评价内嵌模块里的『查看全部』入口。
+
+    触发场景: 详情页点『评价』tab 后进入内嵌评价模块(如古今内衣/珠宝等 WebView 店),
+    模块含视频缩略图/轮播等持续动画, uiautomator 永不进入 idle, dump 文本拿不到任何
+    节点。但『查看全部』恒在评价标题行『评价(N) ... 查看全部 >』最右, 且标题行紧贴
+    tab 栏(品牌橙下划线)之下。故:
+
+    1) 用橙色像素行定位 tab 栏下沿(tab_bar_bottom);
+    2) 在 [tab_bar_bottom+5, tab_bar_bottom+~130] 带内找『既有左侧文字(评价(N)标签)
+       又右侧近屏右缘有深色文字簇』的文字行带, 该带即为评价标题行;
+    3) 返回其右段文字簇中心作为『查看全部』点击点。
+
+    :return (cx, cy) 或 None。"""
+    png = os.path.join(tempfile.gettempdir(), "dianping_viewall.png")
+    if not _screencap(png):
+        return None
+    try:
+        from PIL import Image
+        img = Image.open(png).convert("RGB")
+    except Exception:
+        return None
+    W, H = img.size
+    if W < 10 or H < 10:
+        return None
+    px = img.load()            # RGB, 查品牌橙下划线
+    gp = img.convert("L").load()  # 灰度, 查深色文字块
+    # --- 步骤1: 找 tab 栏橙下划线(品牌橙约 RGB 255,126,0)。取最上方第一个橙带底沿,
+    #            下方优惠券/促销橙块(y ~0.28h 起)会干扰"取最后", 必须取首个 ---
+    tab_bottom = None
+    found_band = False
+    for y in range(int(0.05 * H), int(0.30 * H)):
+        cnt = 0
+        for x in range(0, W, 3):
+            r, g, b = px[x, y]
+            if r > 215 and 70 < g < 155 and b < 70:
+                cnt += 1
+        if cnt >= 6:
+            if found_band:
+                tab_bottom = y      # 同一橙带内推进到带底沿(下划线底)
+            else:
+                found_band = True   # 首个橙带开始
+                tab_bottom = y
+        elif found_band:
+            break                    # 首个橙带结束, 不再向后找更下方橙块
+    if not found_band:
+        tab_bottom = None
+    # --- 步骤2: 在 tab 栏下方找评价标题行(左文字 + 右端深色簇) ---
+    lo = tab_bottom + 5 if tab_bottom is not None else int(0.13 * H)
+    hi = tab_bottom + 140 if tab_bottom is not None else int(0.30 * H)
+    hi = min(hi, H)
+    bands = []          # 水平文字行带 [(y_start,y_end)]
+    cur = None
+    for y in range(lo, hi):
+        left = any(gp[x, y] < 140 for x in range(int(0.06 * W), int(0.45 * W)))
+        rxs = [x for x in range(int(0.78 * W), int(0.995 * W)) if gp[x, y] < 140]
+        if left and len(rxs) >= 3:
+            if cur is None:
+                cur = [y, y]
+            else:
+                cur[1] = y
+        else:
+            if cur:
+                bands.append(cur)
+                cur = None
+    if cur:
+        bands.append(cur)
+    # 取下面满足条件的行带(高度≤34px 单行; 右段近屏右缘; 宽40~180px)
+    for a, b in bands:
+        if (b - a) > 34:
+            continue
+        rxs = [x for y in range(a, b + 1)
+               for x in range(int(0.78 * W), int(0.995 * W)) if gp[x, y] < 140]
+        if len(rxs) < 15:
+            continue
+        x1, x2 = min(rxs), max(rxs)
+        if (x2 - x1) < 40 or (x2 - x1) > 180:
+            continue
+        if x2 < int(0.90 * W):   # 需对齐到近屏右缘
+            continue
+        return (x1 + x2) // 2, (a + b) // 2
+    # --- 步骤3兜底: 固定比例(大众点评标准详情页布局: nav+tab上方, 标题行~0.15h) ---
+    fx, fy = int(0.95 * W), int(0.15 * H)
+    return (fx, fy)
+
+def _dismiss_verify_popup(xml: str) -> bool:
+    """关闭『身份核实』风控弹窗(内嵌WebView, 右上角 btn_close_verify 关闭按钮)。
+    它会悬浮遮挡首页, 使 _back_to_homepage 检测不到'关注/附近'而只知 back()
+    但对 webview 弹窗无效, 于是一直卡在首页识别 -> 整批导航级联失败。
+    返回是否成功点击了关闭按钮。"""
+    if "身份核实" not in xml and "btn_close_verify" not in xml:
+        return False
+    m = re.search(r'resource-id="[^"]*btn_close_verify[^"]*"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+                  xml)
+    if not m:
+        return False
+    x1, y1, x2, y2 = map(int, m.groups())
+    adb.tap((x1 + x2) // 2, (y1 + y2) // 2, human=False)
+    _wait(1.2)
+    return True
+
 def _back_to_homepage(tries=12) -> bool:
     """持续back直到回到首页（标志: 有'关注'+'附近'），tries 上限。
     若无法回到首页，兜底尝试拉起大众点评包。
     注意: 页面有持续动画(如语音评价)时 dump 会一直失败,此时不能抛异常
-    中断批量测试,而应继续 back 离开动态页面。"""
+    中断批量测试,而应继续 back 离开动态页面。
+    遇『身份核实』风控弹窗先点关闭按钮, 而不是无效 back。"""
     for _ in range(tries):
         try:
             xml = _dump(tries=1, inner=1)  # 快速失败: 动画页 dump 失败立即 back, 不内部反复重试
             if "关注" in xml and "附近" in xml:
                 return True
+            if _dismiss_verify_popup(xml):
+                continue
         except RuntimeError:
             pass  # dump 失败(动画未稳定) -> 继续 back 离开动态页
         adb.back()
@@ -309,7 +442,20 @@ def _pick_first_card(kw: str):
     NOISE = ("相关推荐", "智能排序", "离我最近", "好评优先", "人气最高", "筛选",
              "全城", "分类", "排序",
              # 结果页固定顶部的分类筛选tab标签(非门店卡), 位于扫描带内会先于首卡被选中
-             "全部", "商户", "团购", "外卖", "内容", "用户")
+             "全部", "商户", "团购", "外卖", "内容", "用户",
+             # 新版 WebView 结果页顶部"本店暂无…相关结果，为你推荐"提示行: 含完整 kw
+             # 会被 _card_match 误判 full 且 y 最小, 必须先于门店卡排除
+             "暂无", "为你推荐", "相关结果",
+             # 结果页顶部营销横幅(非门店卡): 惊喜券/满减优惠条(如"满满300减24")
+             # 无品牌词却 y 最小, 会被误当首卡点击无效, 必须排除
+             "惊喜券", "满减")
+    # 优惠券横幅常在顶行(y最小)且文案多变(满300减24 / 满150减12 / 立减等), 逐个
+    # 字面过滤不可靠, 用正则识别: 满/减/优惠券/券/立减 + 数字 组合的促销条。
+    _PROMO_RE = re.compile(
+        r"(满\s*\d+\s*(?:减|立减|免)|立减\s*\d+|减\s*\d+\s*[元]|券\s*后|优惠券|抵用券|代金券)")
+    def _is_promo(t: str) -> bool:
+        # 数字+满减/券 促销条, 排除真实店名中含"券"的(如"代金券门店"少见, 风险可接受)
+        return bool(_PROMO_RE.search(t))
     xml = _ensure_dumpable()
     # 仅取 text 属性非空且有 bounds 的节点, 按 [y,x] 升序
     pat = re.compile(r'text="([^"]+)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"')
@@ -324,12 +470,42 @@ def _pick_first_card(kw: str):
             continue
         if any(n in t for n in NOISE):
             continue
-        cands.append(((y1, x1), (x1 + x2) // 2, cy, t))
+        if _is_promo(t):
+            continue
+        cands.append(((y1, x1), (x1 + x2) // 2, cy, t, (x1, y1, x2, y2)))
     cands.sort()
-    if cands:
-        _, cx, cy, text = cands[0]
-        return cx, cy, text
-    return None, None, None
+    if not cands:
+        return None, None, None
+    _, cx, cy, text, tb = cands[0]
+    # 首卡店名可能被渲染成图片/评分等小文本(如 0506 上海砂锅饭店: 无店名 text 节点,
+    # 只有评分 '4.1' 高4px), 点击文本中心会命中评分标签无法进详情。此时改为点击
+    # 包含该文本的整张门店卡(gridView_item_wrapper 容器)中心 —— 对正常店是同一张卡。
+    return _card_tap_point(xml, cx, cy, text)
+
+
+def _card_tap_point(xml: str, cx: int, cy: int, text: str):
+    """结果页首卡的点击点: 优先改为包含目标文本(cx,cy)的 gridView_item_wrapper 卡片
+    容器中心(其宽即屏宽、高即整卡, 点击必中卡体进详情); 找不到容器则退回原文本中心。
+    解决首卡店名图片化/无 text 节点时评分小文本被当首卡点击失效的问题。"""
+    cards = []
+    for m in re.finditer(
+            r'text="gridView_item_wrapper"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
+        x1, y1, x2, y2 = map(int, m.groups())
+        cards.append((x1, y1, x2, y2))
+    # 取包含目标点、面积最小的容器(最内层卡片), 该卡横跨整屏故 (x1+x2)//2≈屏中
+    best = None
+    for b in cards:
+        bx1, by1, bx2, by2 = b
+        if bx1 <= cx <= bx2 and by1 <= cy <= by2:
+            area = (bx2 - bx1) * (by2 - by1)
+            if best is None or area < best[0]:
+                best = (area, b)
+    if best:
+        _, b = best
+        return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2, text
+    # 兜底: 无容器(非常见结果页布局)时退回文本中心
+    return_cx, return_cy, return_text = cx, cy, text
+    return return_cx, return_cy, return_text
 
 def _is_detail_page(xml: str) -> bool:
     """是否已进入店铺详情页（而非仍在结果页）。"""
@@ -402,24 +578,53 @@ def _detail_shop_name(xml: str) -> str:
     cands.sort(key=lambda c: (c[0], c[1]))  # 按 y 升序
     return cands[0][2]
 
+_SUGGEST_FLAGS = ("历史搜索", "搜索发现", "最近搜索", "店内热搜")
+
+def _is_suggest_page(xml: str) -> bool:
+    """是否仍在搜索建议页（未提交成功）。
+    新版改版后结果页可能改为 WebView 渲染(DPPicassoBoxActivity), 不再含原生
+    资源 SearchPagerListView / search_edit_text, 因此不能再用旧标志判断提交是否
+    成功; 反过来只要页面不再呈现"搜索建议"特征(有 input 框或历史搜索/热搜标题),
+    即视为已离开建议页、提交生效。"""
+    if 'resource-id="com.dianping.v1:id/search_edit_text"' in xml:
+        return True
+    return any(t in xml for t in _SUGGEST_FLAGS)
+
 def _submit_search() -> bool:
-    """点右上搜索按钮或回车，确认进入搜索结果页（SearchPagerListView）。"""
-    xml = _dump(tries=2, inner=1)  # 搜索建议页无动画, 快速失败即可
-    # 找y<15%、文本含'搜索'、最靠右节点（右上搜索按钮）
+    """点右上搜索按钮或回车，确认离开搜索建议页进入结果页。
+    兼容新版 WebView 结果页(无 SearchPagerListView)：以"不再停留在搜索建议页"
+    作为提交成功的判据；若仍在建议页(按钮未响应)则回车兜底重试。
+
+    关键: 搜索建议页输入框光标闪烁/联想下拉有持续动画, dump 无法 idle 而反复失败。
+    此时不能靠 dump 拿『搜索』按钮坐标——改为直接用回车(keyevent 66)提交: 回车在
+    联想页会选中匹配项/提交搜索, 不依赖 dump 即可离开建议页。"""
     btn = None
-    for b in adb.find_elements_by_text(xml, "搜索"):
-        cx, cy = _center(b)
-        if cy < int(h * 0.15) and (btn is None or cx > btn[0]):
-            btn = (cx, cy)
-    if btn:
+    try:
+        xml = _dump(tries=2, inner=1)  # 搜索建议页无动画, 快速失败即可
+        # 找y<15%、文本含'搜索'、最靠右节点（右上搜索按钮）
+        found = False
+        for b in adb.find_elements_by_text(xml, "搜索"):
+            cx, cy = _center(b)
+            if cy < int(h * 0.15) and (btn is None or cx > btn[0]):
+                btn = (cx, cy)
+        found = btn is not None
+    except RuntimeError:
+        found = False  # dump 失败(光标/联想动画) -> 直接用回车提交
+    if found:
         adb.tap(btn[0], btn[1], human=False)
     else:
-        # 找不到按钮回退回车
         adb.shell("input keyevent 66")
     time.sleep(0.6)  # 点搜索后等结果页转场; _ensure_dumpable 已在失败时滑动重试, 无需长等
-    xml = _ensure_dumpable()  # 结果页搜索框光标闪烁会挂起 dump, 下滑失焦恢复
-    # 搜索结果页标志: SearchPagerListView
-    return "SearchPagerListView" in xml
+    for _ in range(3):
+        try:
+            xml = _ensure_dumpable()  # 结果页光标闪烁/动画会挂起 dump, 下滑失焦恢复
+        except RuntimeError:
+            continue
+        if not _is_suggest_page(xml):
+            return True  # 已离开建议页 → 结果页(原生或新版 WebView 均可)
+        adb.shell("input keyevent 66")  # 仍在建议页 → 回车兜底再提交
+        time.sleep(0.6)
+    return False
 
 def _is_review_list(xml: str) -> bool:
     """是否已进入评价列表页。
@@ -431,47 +636,172 @@ def _is_review_list(xml: str) -> bool:
 def _click_evaluation_tab() -> bool:
     """点击详情页「评价」入口，进入评价列表。
     兼容不同店铺布局：从详情页收集候选入口（『评价』tab、『评价 (N)』标题、
-    评价区『查看全部』），按从左到右逐个点击，直到检测到评价列表页。"""
-    def _collect_cands(xml):
+    评价区『查看全部』），按优先级逐个点击，直到检测到评价列表页。
+
+    踩坑总结(多店诊断得出, 是本函数多次回归的根源):
+    - 详情页底部那个 pri=1 的『查看全部』(y近屏幕底部) 往往是**别处入口**(品牌/
+      相关推荐), 点了会跳进首页推荐信息流, 不再是评价入口。正确入口通常是
+      『评价』tab 或 与『评价 (N)』计数同行的『查看全部』。
+    - 因此候选优先级: 与计数同行的查看全部(pri=3) > 中上部内嵌模块查看全部(pri=2)
+      > 『评价』tab(pri=1) > 纯底部查看全部(pri=0)。『评价』tab 必须高于底部查看全部。
+    - 点错入口(落到无任何评价候选的页面, 如推荐页/首页)必须 back() 回详情页,
+      继续试下一个候选, 而不是原地空转耗尽轮数。
+    - 点『评价』后进入------持动画内嵌模块(dump失败)时走像素定位『查看全部』。
+    """
+    def _collect_cands(xml, skip=()):
         cands = []
-        # 主入口：文本含『评价』，避开『写评价/语音评价/当地人评价』
+        # 收集『评价 (N)』计数行的 y 区间: 与它同行的『查看全部』才是进独立评价
+        # 列表的可靠入口(底部汇总栏, 如老大昌/药房的 y≈0.97h)
+        ec_rows = []
+        for b in adb.find_elements_by_text(xml, "评价"):
+            t = (b.get("text") or "").strip()
+            if t.startswith("评价") and "(" in t and ")" in t:
+                ec_rows.append((b["bounds"][1], b["bounds"][3]))
+        # 咨询类入口的 bounds 禁区(如珠宝/服饰店详情页底部悬浮『在线咨询』框,
+        # 其 y 常与评价『查看全部』重叠, 点击会误入客服对话框——见天宝龙凤 0201)。
+        # 任何候选入口若与咨询类节点 bound 相交, 一律排除。
+        _consult_rects = [b["bounds"] for b in
+                          adb.find_elements_by_text(xml, "咨询")
+                          if (b.get("text") or "").strip()]
+
+        def _same_ecrow(y1, y2):
+            for (c1, c2) in ec_rows:
+                if y1 <= c2 and y2 >= c1:
+                    return True
+            return False
+
+        def _overlaps_consult(x1, y1, x2, y2):
+            for (cx1, cy1, cx2, cy2) in _consult_rects:
+                if x1 < cx2 and x2 > cx1 and y1 < cy2 and y2 > cy1:
+                    return True
+            return False
+
+        def _skip(cx, cy, t):
+            return any(abs(cx - sx) <= 12 and abs(cy - sy) <= 12
+                       for (sx, sy, _s) in skip)
+
+        # 入口①：『查看全部』。兼容三类布局:
+        #   pri=3  与『评价 (N)』同行的底部汇总栏入口(最可靠, 如老大昌/药房)
+        #   pri=2  页面上中部内嵌模块内的入口(古今内衣/珠宝等新版 WebView)
+        #   pri=0  仅出现在底部且不与计数同行 → 极可能是别处入口陷阱(点了跳推荐页),
+        #          排最后, 仅当其它候选都失败时兜底
+        for b in adb.find_elements_by_text(xml, "查看全部"):
+            cx, cy = _center(b)
+            x1, y1, x2, y2 = b["bounds"]
+            if not (int(0.04 * h) <= cy <= int(0.995 * h)):
+                continue
+            t = (b.get("text") or "").strip()
+            if _overlaps_consult(x1, y1, x2, y2):
+                # 该『查看全部』与『在线咨询』悬浮框重叠 → 触碰会进客服, 排除
+                if os.environ.get("NAV_DEBUG"):
+                    print(f"    [col] 排除与咨询框重叠的查看全部 ({cx},{cy})", flush=True)
+                continue
+            if _same_ecrow(b["bounds"][1], b["bounds"][3]):
+                pri = 3
+            elif cy <= int(0.75 * h):
+                pri = 2
+            else:
+                pri = 0
+            if not _skip(cx, cy, t):
+                cands.append((pri, cx, cy, t))
+        # 入口②：文本含『评价』的 tab/标题，避开『写评价/语音评价/当地人评价』
+        #   (含'评价(')。普通店(含多数 WebView 内嵌店)点此 tab 进入内嵌模块或独立列表。
+        #   优先级取 1: 高于底部陷阱『查看全部』(pri=0), 保证先点 tab 而非底部坑。
         for b in adb.find_elements_by_text(xml, "评价"):
             cx, cy = _center(b)
             if not (int(0.05 * h) <= cy <= int(0.60 * h)):
                 continue
             t = (b.get("text") or "").strip()
-            if any(k in t for k in ("写评价", "语音评价", "当地人评价")):
+            if any(k in t for k in ("写评价", "语音评价", "当地人评价", "评价(")):
                 continue
-            cands.append((cx, cy, t))
-        # 兜底入口：评价区『查看全部』
-        if not cands:
-            for b in adb.find_elements_by_text(xml, "查看全部"):
-                cx, cy = _center(b)
-                if int(0.05 * h) <= cy <= int(0.50 * h):
-                    cands.append((cx, cy, (b.get("text") or "").strip()))
+            if _skip(cx, cy, t):
+                continue
+            cands.append((1, cx, cy, t))
+        cands.sort(key=lambda c: (-c[0], -c[1], c[2]))  # 优先->同级靠右
         return cands
 
-    for _ in range(4):
-        xml = _ensure_dumpable_detail()
-        cands = _collect_cands(xml)
+    tried = []  # 已尝试失败的入口坐标, back 回详情后跳过, 避免反复点同一陷阱
+    for _ in range(8):
+        try:
+            # 静止模式: 收集『查看全部』/『评价』候选时不能下滑(会把顶部入口滚走)
+            xml = _ensure_dumpable_detail(scroll=False)
+        except RuntimeError:
+            _wait(2.5)
+            continue
+        if _is_review_list(xml):
+            return True
+        if not _is_detail_page(xml):
+            # 误跳离详情页(推荐页/首页等): back 回详情再继续
+            adb.back()
+            _wait(1.0)
+            continue
+        cands = _collect_cands(xml, skip=tried)
+        if os.environ.get("NAV_DEBUG"):
+            print(f"  [evdebug] dump len={len(xml)} cands={[(c[1],c[2],c[3],c[0]) for c in cands]} "
+                  f"has_查看全部={'查看全部' in xml}", flush=True)
         if not cands:
             _wait()
             continue
-        # 从左到右尝试（『评价 (N)』标题通常在最左，实测为有效入口）
-        cands.sort(key=lambda c: (c[0], c[1]))
-        for cx, cy, _t in cands:
-            adb.tap(cx, cy, human=False)
+        for _pri, _cx, _cy, _t in cands:
+            if os.environ.get("NAV_DEBUG"):
+                print(f"  [evdebug] 尝试入口 pri={_pri} ({_cx},{_cy}) '{_t}'", flush=True)
+            adb.tap(_cx, _cy, human=False)
             _wait(2.5)
-            xml = _ensure_dumpable_detail()
-            if _is_review_list(xml):
+            try:
+                _x = _dump(tries=1, inner=1)
+            except RuntimeError:
+                _x = None
+            if os.environ.get("NAV_DEBUG"):
+                print(f"  [evdebug] 点后dump {'失败(None/idle)' if _x is None else len(_x)} "
+                      f"is_review={_x is not None and _is_review_list(_x)}", flush=True)
+            if _x is not None and _is_review_list(_x):
                 return True
+            if _x is None:
+                # dump失败 -> 内嵌持续动画模块: 像素定位『查看全部』
+                _kw = _pixel_find_view_all()
+                if _kw is not None:
+                    if os.environ.get("NAV_DEBUG"):
+                        print(f"  [evdebug] 像素查看全部=({_kw[0]},{_kw[1]}) 点击", flush=True)
+                    adb.tap(_kw[0], _kw[1], human=False)
+                    _wait(3.0)
+                    try:
+                        _x = _dump(tries=1, inner=1)
+                    except RuntimeError:
+                        _x = None
+                    if _x is not None and _is_review_list(_x):
+                        return True
+                # 像素后用稳定页同样走下方判断
+            # 落到稳定非列表页:
+            #  - 若仍在详情/内嵌模块页(有评价候选) -> 交回外层重新收集
+            #  - 若误跳(无评价内容/推荐/首页) -> back 回详情, 标记该入口失败跳过
+            if _x is None:
+                # dump全失败(深动画): 该入口不可靠, back 重试下一候选
+                adb.back()
+                _wait(1.0)
+                tried.append((_cx, _cy, _t))
+                continue
+            nx = adb.extract_all_text(_x, min_len=1)
+            nx = "".join(it["text"] for it in nx)
+            has_eval_marker = any(k in nx for k in ("查看全部", "评价(", "评价 ("))
+            if _is_review_list(_x) or has_eval_marker:
+                break  # 新页面仍有评价内容 -> 交外层 while 重新收集(040113 场景)
+            # 误跳页面(推荐/首页等无评价含)——back 回详情, 跳过该入口
+            if os.environ.get("NAV_DEBUG"):
+                print(f"  [evdebug] 误跳页面(无评价标记) -> back 跳过入口", flush=True)
+            adb.back()
+            _wait(1.0)
+            tried.append((_cx, _cy, _t))
     return False
 
 def _check_negative_selected(xml: str) -> bool:
     """校验「差评」tab处于选中态（不是只存在）。
     无 _parse_xml，改用 XML 字符串判断：
     检查 '差评' 附近是否含 selected="true" / checked="true"；
-    若无则回退检查是否出现差评评分词。"""
+    若无则回退检查是否出现差评评分词。
+    特别处理差评数量为 0 的店铺（如上海药房卢湾瞿溪路店）：此时点「差评 0」后
+    列表为空、无任何差评评分词，也不能出现 selected 态，但切到空差评列表本身
+    就是合法的最终态（采集脚本会识别'看完啦'自然到底得 0 条）——因此识别
+    '差评'后紧跟数字 0 的 tab 文本也算已选中。"""
     flags = ('selected="true"', 'checked="true"')
     for m in re.finditer("差评", xml):
         lo = max(0, m.start() - 150)
@@ -479,24 +809,51 @@ def _check_negative_selected(xml: str) -> bool:
         window = xml[lo:hi]
         if any(f in window for f in flags):
             return True
-    return any(t in xml for t in ("很差", "较差", "很糟糕", "糟糕"))
+    if any(t in xml for t in ("很差", "较差", "很糟糕", "糟糕")):
+        return True
+    # 空差评列表(差评数为0的店, 如上海药房卢湾都市型工业楼宇瞿溪路店): 点「差评」
+    # 后进入空列表, 选中态为视觉样式(uiautomator 读不到 checked), 显示空态文案
+    # 「暂无评价 / 上滑可查看「全部」」。空差评列表是采集0条的合法终态, 视为已选中。
+    if any(t in xml for t in ("暂无评价", "暂无差评", "上滑可查看「全部」")):
+        return True
+    # 差评 tab 文本为「差评 0」/「差评0」: 该店差评数为 0,已切到空差评列表,视为选中
+    for m in re.finditer(r"差评\s*(\d+)", xml):
+        if m.group(1) == "0":
+            return True
+    return False
 
 def _goto_negative_list() -> bool:
     """在评价列表点击「差评」筛选tab，并校验选中。"""
     for _ in range(3):
-        xml = _dump()
+        try:
+            xml = _dump()
+        except RuntimeError:
+            _wait(1.5)
+            continue  # 差评列表也在动画(轮播/加载), dump 短暂失败则重试
         cand = None
+        if os.environ.get("NAV_DEBUG"):
+            print(f"  [negdbg] dump len={len(xml)} 含最新={'最新' in xml} 中评={'中评' in xml} "
+                  f"差评={'差评' in xml} seleterr=None", flush=True)
         # 找y<30%、含'差评'节点，取最上
         for b in adb.find_elements_by_text(xml, "差评"):
             cy = _center(b)[1]
             if cy < int(0.30 * h) and (cand is None or cy < cand[1]):
                 cand = _center(b)
+        if os.environ.get("NAV_DEBUG"):
+            print(f"  [negdbg] 差评候选={cand}", flush=True)
         if not cand:
             _wait()
             continue
         adb.tap(cand[0], cand[1], human=False)
         _wait(2.8)
-        xml = _dump()
+        try:
+            xml = _dump()
+        except RuntimeError:
+            _wait(1.5)
+            continue
+        if os.environ.get("NAV_DEBUG"):
+            print(f"  [negdbg] 点后dump len={len(xml)} 选中={_check_negative_selected(xml)} "
+                  f"差评={'差评' in xml}", flush=True)
         if _check_negative_selected(xml):
             return True
     return False
@@ -592,7 +949,14 @@ def navigate_to_negative_list(kw: str, do_init: bool = True, verbose: bool = Fal
         adb.tap(cx, cy, human=False)
         time.sleep(1.2)  # 原2.0s: 点卡后等详情页转场; 详情页若有动画由 _ensure_dumpable_detail 滑动兜底
         # 详情页有优惠/促销banner持续动画导致 dump 挂起, 用受控下滑兜底
-        xml = _ensure_dumpable_detail()
+        try:
+            xml = _ensure_dumpable_detail()
+        except RuntimeError:
+            # 详情页顶部轮播(珠宝/服饰等)动画致 dump 无法 idle 时, back 回到结果页
+            # 重试取首卡, 而不是抛异常中断整个导航
+            adb.back()
+            _wait()
+            continue
         if _is_detail_page(xml):
             # 结果页首卡标题即真实店名(最可靠来源)。详情页标题区店名标题多被渲染进
             # 动画块/非text节点, _detail_shop_name 扫到的常是 '收录N年/榜单头衔/地址'
