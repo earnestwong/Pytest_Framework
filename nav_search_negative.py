@@ -157,7 +157,12 @@ def _pixel_find_view_all():
     try:
         from PIL import Image
         img = Image.open(png).convert("RGB")
-    except Exception:
+    except Exception as e:
+        # 缺 Pillow 会导致 WebView 店(古今内衣/准国旧/天宝龙凤等评价内嵌模块)无法
+        # 像素定位『查看全部』-> 导航误报"无法进入评价列表"。提示安装以便排查,
+        # 但保持返回 None 静默降级(不中断普通店整批)。
+        print(f"  [nav] 像素定位不可用(Pillow 缺失: {e}); "
+              f"WebView 店导航将失败, 请 pip install pillow", flush=True)
         return None
     W, H = img.size
     if W < 10 or H < 10:
@@ -221,6 +226,42 @@ def _pixel_find_view_all():
     # --- 步骤3兜底: 固定比例(大众点评标准详情页布局: nav+tab上方, 标题行~0.15h) ---
     fx, fy = int(0.95 * W), int(0.15 * H)
     return (fx, fy)
+
+def _pixel_tap_detail_review_tab():
+    """详情页持续动画导致 dump 恒失败时的兜底入口。
+
+    触发场景(洁而精川菜馆复兴公园店): 详情页顶部视频 banner 自动播放 + 页面内
+    『秒杀』倒计时每秒刷新, 二者叠加使 uiautomator 永远等不到 idle, 静止 dump
+    连续超时 -> 文本候选(『评价』tab/『查看全部』)一个都拿不到, 导航死循环后放弃。
+    这类页面入口是详情页的『评价』内容 tab(与 优惠/推荐菜 并排), 不是内嵌模块里的
+    『查看全部』, 故 _pixel_find_view_all 不适用。
+
+    做法: 受控下滑约 0.25h 让内容 tab 栏吸顶固定在顶部(顶部视频 banner 滚出视口),
+    再按比例点击 tab 栏最右的『评价』tab 进入评价模块; 进入后 dump 即可恢复
+    (评价模块无上述持续动画), 返回取到的 XML 交回外层继续收集『查看全部』候选。
+
+    比例依据(1200x1920 实测): tab 栏 3 项均匀分布, 『评价』在最右 x≈0.78w;
+    吸顶后 tab 行 y≈0.087h。多档微调兜底不同字号/布局。
+
+    :return 取到的 XML(进入评价模块且能 dump); 全失败返回 None。"""
+    if os.environ.get("NAV_DEBUG"):
+        print("  [evdebug] 详情页静止dump失败 -> 像素点击『评价』内容tab兜底", flush=True)
+    # 下滑让内容 tab 栏吸顶(顶部视频 banner 滚出视口)
+    adb.shell(f"input swipe {w // 2} {int(h * 0.45)} {w // 2} {int(h * 0.20)} 500")
+    _wait(0.8)
+    for fx, fy in ((0.78, 0.087), (0.78, 0.10), (0.72, 0.087), (0.84, 0.087)):
+        adb.tap(int(fx * w), int(fy * h), human=False)
+        _wait(2.0)
+        try:
+            x = _dump(tries=1, inner=1)
+        except RuntimeError:
+            continue
+        # 命中『评价』tab: xml 含评价模块标志(查看全部 / 评价(N) / 完整筛选行)
+        if _is_review_list(x) or "查看全部" in x or "评价(" in x or "评价 (" in x:
+            if os.environ.get("NAV_DEBUG"):
+                print(f"  [evdebug] 像素点『评价』tab成功 @({fx:.2f}w,{fy:.3f}h)", flush=True)
+            return x
+    return None
 
 def _dismiss_verify_popup(xml: str) -> bool:
     """关闭『身份核实』风控弹窗(内嵌WebView, 右上角 btn_close_verify 关闭按钮)。
@@ -440,7 +481,7 @@ def _pick_first_card(kw: str):
     分栏标题等非门店文本, 取第一张门店卡标题。只在当前屏查找, 找不到返回 None。
     :return (cx, cy, card_text); 找不到返回 (None, None, None)"""
     NOISE = ("相关推荐", "智能排序", "离我最近", "好评优先", "人气最高", "筛选",
-             "全城", "分类", "排序",
+             "全城", "分类", "排序", "距离",
              # 结果页固定顶部的分类筛选tab标签(非门店卡), 位于扫描带内会先于首卡被选中
              "全部", "商户", "团购", "外卖", "内容", "用户",
              # 新版 WebView 结果页顶部"本店暂无…相关结果，为你推荐"提示行: 含完整 kw
@@ -474,6 +515,39 @@ def _pick_first_card(kw: str):
             continue
         cands.append(((y1, x1), (x1 + x2) // 2, cy, t, (x1, y1, x2, y2)))
     cands.sort()
+    # 小区/租房卡片排除: 搜索词含地名或小区名时(如『上海药房(报春一村店)』含小区名
+    # 『报春一村』), 点评会把该『小区』卡片排在商户结果之前(见 040115 场景):
+    #   y最小的是小区卡(『报春一村』/『4387元/月』/『小区』/『租房』/『二手房』),
+    #   目标店『上海药房(报春一村店)』在其下方。若直接取最顶部文本会选中小区卡,
+    #   点击进入小区详情页而非店铺(进错店)。
+    # 定位含小区标记文本的卡容器(gridView_item_wrapper)边界, 排除其内所有候选。
+    # 注意: 卡容器标识在 content-desc 属性(text 为空), 故需匹配 content-desc。
+    _card_rects = [tuple(map(int, mm.groups())) for mm in re.finditer(
+        r'(?:text|content-desc)="gridView_item_wrapper"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)]
+    _comm_rects = []
+    for mm in re.finditer(
+            r'text="(小区|租房|二手房|有出租房|有二手房)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
+        mx1, my1, mx2, my2 = map(int, mm.groups()[1:])
+        mcx, mcy = (mx1 + mx2) // 2, (my1 + my2) // 2
+        # 取包含该标记、面积最小的卡容器(最内层卡片)
+        best = None
+        for (bx1, by1, bx2, by2) in _card_rects:
+            if bx1 <= mcx <= bx2 and by1 <= mcy <= by2:
+                area = (bx2 - bx1) * (by2 - by1)
+                if best is None or area < best[0]:
+                    best = (area, (bx1, by1, bx2, by2))
+        if best:
+            _comm_rects.append(best[1])
+    if _comm_rects:
+        def _in_comm(cx_, cy_):
+            return any(bx1 <= cx_ <= bx2 and by1 <= cy_ <= by2
+                       for (bx1, by1, bx2, by2) in _comm_rects)
+        kept = [c for c in cands if not _in_comm(c[1], c[2])]
+        if kept:
+            if os.environ.get("NAV_DEBUG"):
+                print(f"  [card] 排除小区卡 {len(cands) - len(kept)} 个候选文本, "
+                      f"首卡改取 ({kept[0][1]},{kept[0][2]}) '{kept[0][3][:20]}'", flush=True)
+            cands = kept
     if not cands:
         return None, None, None
     _, cx, cy, text, tb = cands[0]
@@ -722,10 +796,17 @@ def _click_evaluation_tab() -> bool:
 
     tried = []  # 已尝试失败的入口坐标, back 回详情后跳过, 避免反复点同一陷阱
     for _ in range(8):
+        xml = None
         try:
             # 静止模式: 收集『查看全部』/『评价』候选时不能下滑(会把顶部入口滚走)
             xml = _ensure_dumpable_detail(scroll=False)
         except RuntimeError:
+            # 详情页持续动画(顶部视频banner自动播放 / 秒杀倒计时每秒刷新)使 uiautomator
+            # 恒无法 idle, 静止 dump 全失败 -> 文本候选一个都拿不到(洁而精场景)。
+            # 兜底: 受控下滑使内容 tab 栏吸顶, 像素点击最右『评价』tab 进评价模块,
+            # 进入后 dump 恢复, 下方候选收集即可正常找到『查看全部』。
+            xml = _pixel_tap_detail_review_tab()
+        if xml is None:
             _wait(2.5)
             continue
         if _is_review_list(xml):

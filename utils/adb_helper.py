@@ -263,6 +263,43 @@ class ADBHelper:
             time.sleep(0.8)
         raise RuntimeError(f"uiautomator dump 失败(重试 {retries} 次): {last_err}")
 
+    def dump_ui_skip_animation(self, w: Optional[int] = None,
+                               h: Optional[int] = None,
+                               dists=(150, 250, 350)) -> str:
+        """
+        dump 当前 UI,自动越过持续动画区。
+
+        背景: 大众点评差评/评价列表里的"9 图长评论"(九宫格大图)及顶部促销 banner 等
+        自绘区域持续请求帧, 会让 uiautomator 找不到 idle 而反复报 'could not get idle
+        state' 挂死(dump_ui 抛 RuntimeError)。修复方式为"越块下滑": dump 失败后受控
+        小幅下滑(用 input swipe 慢速拖动, 不打惯性 fling——快速 fling 会把首卡/GIF
+        动画块滚出可视区导致 dump 选错对象), 把动画块滚出视口后重试, dump 随即恢复。
+
+        注意: 本方法在失败时会下滑以越块, 仅用于"滚动中拍屏读取列表"的场合
+        (差评列表逐屏抓取、滚动后的补数重拍)。退页面/详情页拍屏场景不要用它,
+        那里不应因 dump 失败而改变滚动位置。
+
+        :param w, h: 屏幕分辨率, 缺省自动获取
+        :param dists: 依次尝试的下滑距离(px), 越过大动画块后即成功
+        :return UI XML
+        :raise RuntimeError 多次仍失败时抛出, 由调用方尝试恢复
+        """
+        try:
+            return self.dump_ui(retries=1)
+        except RuntimeError:
+            pass
+        if w is None or h is None:
+            w, h = self.get_screen_size()
+        for dist in dists:
+            self.shell(f"input swipe {w // 2} {int(h * 0.68)} "
+                       f"{w // 2} {int(h * 0.68) - dist} 600")
+            time.sleep(0.4)
+            try:
+                return self.dump_ui(retries=1)
+            except RuntimeError:
+                continue
+        raise RuntimeError("UI dump 连续失败(大图动画块未越出)")
+
     def find_elements_by_text(self, xml_str: str, text: str) -> List[Dict]:
         """
         在 UI XML 中按文本模糊匹配元素

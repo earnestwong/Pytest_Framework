@@ -864,7 +864,9 @@ def main():
         print(f"--- 第 {screen_idx + 1}{('屏' if infinite else f'/{args.scroll} 屏')} ---")
 
         # 1. dump 当前屏(复用于:到底检测 + 验证码检测 + 全文按钮定位)
-        xml_str = adb.dump_ui()
+        #    用越块 dump:列表里 9 图长评论(九宫格大图)是持续动画区,uiautomator
+        #    无法 idle 而挂死,dump 失败时受控下滑越过动画块后重试(dump_ui_skip_animation)
+        xml_str = adb.dump_ui_skip_animation()
 
         # 1a. 到底检测:评论列表底部出现"已折叠部分评价"/"看完啦"等提示
         if any(h in xml_str for h in END_HINTS):
@@ -951,8 +953,8 @@ def main():
             adb.tap(x, y, human=False)
             adb.human_delay(1.0, 2.0)
             expanded += 1
-            # 重新 dump:展开后坐标全变,必须刷新
-            xml_str = adb.dump_ui()
+            # 重新 dump:展开后坐标全变,必须刷新(越块 dump:防 9 图长评论动画区挂死)
+            xml_str = adb.dump_ui_skip_animation()
             # 检测是否误进评论详情页(小屏设备双击/坐标偏差导致)
             # 注意:不能用 strict 判定(列表页含"丰裕(商家)"标签会误判详情页),
             # 用宽松判定 + 二次确认
@@ -1180,8 +1182,8 @@ def main():
                 y2 = int(h * 0.58)  # 往下滑 8%,把上方滚出的用户名露出来
                 adb.swipe(w // 2, y1, w // 2, y2, duration_ms=800, human=False)
                 adb.human_delay(1.0, 1.5)
-                # 重新 dump + 提取 + 解析
-                retry_xml = adb.dump_ui()
+                # 重新 dump + 提取 + 解析(越块 dump:防 9 图长评论动画区挂死)
+                retry_xml = adb.dump_ui_skip_animation()
                 new_items = adb.extract_all_text(retry_xml, min_len=1)
                 new_cards = parser.parse(new_items)
                 # 按 date + content前20 匹配,补全用户名
@@ -1233,7 +1235,8 @@ def main():
                 y2 = y1 - int(h * 0.08)
                 adb.swipe(w // 2, y1, w // 2, y2, duration_ms=600, human=False)
                 adb.human_delay(1.0, 1.5)
-                retry_xml = adb.dump_ui()
+                # 越块 dump:防 9 图长评论动画区挂死
+                retry_xml = adb.dump_ui_skip_animation()
                 new_items = adb.extract_all_text(retry_xml, min_len=1)
                 new_cards = parser.parse(new_items)
                 for old_card in cards:
@@ -1280,7 +1283,8 @@ def main():
                 y2 = y1 - int(h * 0.08)  # 下滑 8% 屏高,与3c2一致(比例自适应分辨率)
                 adb.swipe(w // 2, y1, w // 2, y2, duration_ms=600, human=False)
                 adb.human_delay(1.0, 1.5)
-                retry_xml = adb.dump_ui()
+                # 越块 dump:防 9 图长评论动画区挂死
+                retry_xml = adb.dump_ui_skip_animation()
                 new_items = adb.extract_all_text(retry_xml, min_len=1)
                 new_cards = parser.parse(new_items)
                 for old_card in cards:
