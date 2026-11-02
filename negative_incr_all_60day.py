@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-串联两个脚本，自动批量补采全部 47 家店铺最近 30 天的差评（含商家回复及回复日期）：
+串联两个脚本，自动批量补采全部店铺最近 60 天的差评（含商家回复及回复日期）：
   1. 店铺导航:  nav_search_negative.navigate_to_negative_list(kw)
               从首页搜索并进入目标店铺的「差评」列表顶部
-  2. 增量采集:  子进程运行 collect_native_incr.py --cutoff-days 30
-              从差评列表顶部往下采集，遇到 review_date < 今天-30天 的旧评论即停止，
+  2. 增量采集:  子进程运行 collect_native_incr.py --cutoff-days 60
+              从差评列表顶部往下采集，遇到 review_date < 今天-60天 的旧评论即停止，
               按 hash 去重入库 store_reviews_negative，并输出 CSV/JSON。
 
 单店失败不中断整批，继续下一家；校验码时暂停等待人工处理。
@@ -54,7 +54,7 @@ def _load_shops():
 # (org_code补零, store_name, 搜索关键词 kw)——唯一数据源 stores_config.json
 SHOPS = _load_shops()
 
-CUTOFF_DAYS = 30                         # 采集最近 30 天差评(边界=今天-30天)
+CUTOFF_DAYS = 60                         # 采集最近 60 天差评(边界=今天-60天)
 CAPTURE_SCRIPT = os.path.join(BASE, "collect_native_incr.py")
 OUT_CSV = os.path.join(BASE, "_negative_incr_all_results.csv")
 
@@ -73,12 +73,55 @@ def run_capture(org_code: str, shop_name: str) -> tuple:
         return False, f"子进程异常: {e!r}"
 
 
+def _wait_device(nav, timeout=180):
+    """等待设备重新上线(USB 掉线后自动恢复),上线返回 True。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            nav.adb.get_screen_size()
+            return True
+        except Exception:
+            print("  设备离线,等待重新连接 USB...", flush=True)
+            time.sleep(10)
+    return False
+
+
+def _wait_manual_captcha(nav, timeout=900, interval=15):
+    """图标点选验证码需人工完成: 轮询直到验证码消失,完成返回 True。"""
+    print("  !!! 请在设备上人工完成验证码,完成后自动继续(最多等待 15 分钟)", flush=True)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            nav.adb.get_screen_size()
+        except Exception:
+            print("  设备离线,等待重新连接 USB...", flush=True)
+            time.sleep(interval)
+            continue
+        try:
+            if not nav._check_captcha():
+                print("  [验证] 验证码已消失,继续", flush=True)
+                return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    return False
+
+
 def main():
     start = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     import nav_search_negative as nav
     nav.init()  # 复用导航全局 adb(与 _test_nav_all 一致)
 
     results = []
+    if start > 0 and os.path.exists(OUT_CSV):
+        # 续跑: 保留本次起点之前的已完成结果,避免汇总被覆盖丢失
+        try:
+            with open(OUT_CSV, "r", encoding="utf-8-sig") as f:
+                for row in csv.reader(f):
+                    if len(row) == 5 and row[0].isdigit() and int(row[0]) <= start:
+                        results.append((int(row[0]), row[1], row[2], row[3], row[4]))
+        except Exception as e:
+            print(f"[汇总] 读取既有 {OUT_CSV} 失败: {e}", flush=True)
     print("=" * 64)
     print(f"批量补采全部 {len(SHOPS)} 家店铺最近 {CUTOFF_DAYS} 天差评"
           f" (Start from index {start + 1})")
@@ -89,6 +132,11 @@ def main():
             continue
         print(f"\n##### [{idx}/{len(SHOPS)}] org={org} | {name} | kw={kw} #####",
               flush=True)
+
+        if not _wait_device(nav):
+            print(f"[停止] 设备离线超过 3 分钟,请重新连接 USB 后从第 {idx} 家续跑:"
+                  f" py -3.10 -u negative_incr_all_60day.py {idx - 1}", flush=True)
+            break
 
         # --- 1. 导航到差评列表顶部 ---
         try:
@@ -101,8 +149,10 @@ def main():
             results.append((idx, org, name, "NAV_FAIL", r.get("err", "")))
             print(f"  [NAV_FAIL] {r.get('err','')}", flush=True)
             if "验证码" in r.get("err", ""):
-                print("  !!! 遇到验证码,请人工处理; 10 秒后重试本店", flush=True)
-                time.sleep(10)
+                if not _wait_manual_captcha(nav):
+                    print(f"  [停止] 验证码 15 分钟内未完成,请处理后从第 {idx} 家续跑:"
+                          f" py -3.10 -u negative_incr_all_60day.py {idx - 1}", flush=True)
+                    break
                 try:
                     r2 = nav.navigate_to_negative_list(kw, do_init=False, verbose=True)
                 except Exception as e:
@@ -115,7 +165,7 @@ def main():
             else:
                 continue
 
-        # --- 2. 采集最近 30 天差评(子进程) ---
+        # --- 2. 采集最近 60 天差评(子进程) ---
         print(f"  >>> 开始采集 {name} 最近 {CUTOFF_DAYS} 天差评...", flush=True)
         ok, note = run_capture(org, name)
         status = "DONE" if ok else "CAP_FAIL"
@@ -123,6 +173,7 @@ def main():
         print(f"  [{status}] {name}: {note}", flush=True)
 
     # --- 汇总写 CSV ---
+    results.sort(key=lambda r: r[0])
     with open(OUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["index", "org_code", "store_name", "status", "note"])

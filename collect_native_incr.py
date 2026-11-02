@@ -28,6 +28,7 @@
 import sys
 import os
 import re
+import hashlib
 import json
 import argparse
 
@@ -828,7 +829,8 @@ def main():
             # 商店主页判定:星级卡片 + "评价(N)" tab,且无评论筛选栏(全部/差评/中评/好评)
             if adb.detect_review_detail_page(xml_str):
                 items = adb.extract_all_text(xml_str, min_len=1)
-                has_eval_tab = any(re.match(r"^评价\s*\(\d+\)$", it["text"]) for it in items)
+                # 节点可能把 "评价" 与 "(N)" 拆开渲染,用包含式正则而非整串匹配
+                has_eval_tab = any(re.search(r"评价\s*[（(]\d+[）)]", it["text"]) for it in items)
                 has_filter = any(it["text"] in ("全部", "差评", "中评", "好评") for it in items)
                 if has_eval_tab and not has_filter:
                     print(f"  [定位] 已跳出到商店主页,执行返回恢复")
@@ -836,6 +838,17 @@ def main():
                     adb.human_delay(3.0, 4.0)
                     xml_str = adb.dump_ui()
                     continue
+            # 商店主页兜底判定(不依赖星级卡是否被识别): 底部"商户信息"是商店主页独有
+            # 文案;差评列表没有该节点。商店主页的标签筛选区会被误当成列表,点标签会反复
+            # 重置列表造成同屏死循环,命中即 back() 回差评列表。
+            _items_shop = adb.extract_all_text(xml_str, min_len=1)
+            if any(it["text"] == "商户信息" for it in _items_shop) \
+                    and not any(it["text"] in ("全部", "差评", "中评", "好评") for it in _items_shop):
+                print(f"  [定位] 命中商店主页特征(商户信息),执行返回恢复")
+                adb.back()
+                adb.human_delay(3.0, 4.0)
+                xml_str = adb.dump_ui()
+                continue
             # 图片大图浏览页判定:3d步点击商家回复候选时可能误点评论图片进入全屏看图页。
             # 特征:@用户名节点(如"@segdsh",列表页/详情页用户名均无@前缀) + 无评论筛选栏。
             # 该页面 detect_review_detail_page 返回 False(无星级卡/无"发条友善评论吧"),
@@ -856,6 +869,8 @@ def main():
     screen_idx = 0
     no_neg_screen_count = 0  # 连续"屏内无差评卡片"计数(>=2 才判定真跳出,防单屏偶发误判)
     stall_count = 0  # 连续"无新增且无有效卡片"屏数(列表丢失/卡死兜底,>=3 则结束采集)
+    last_screen_sig = None  # 上一屏 dump 指纹,用于识别"列表被标签筛选重置"的同屏死循环
+    same_screen_count = 0
     while True:
         # 固定模式:达到屏数上限则停
         if not infinite and screen_idx >= args.scroll:
@@ -867,6 +882,19 @@ def main():
         #    用越块 dump:列表里 9 图长评论(九宫格大图)是持续动画区,uiautomator
         #    无法 idle 而挂死,dump 失败时受控下滑越过动画块后重试(dump_ui_skip_animation)
         xml_str = adb.dump_ui_skip_animation()
+
+        # 1z. 同屏死循环兜底:标签筛选被误触/列表无法滚动时,每屏 dump 完全相同,
+        # 原"无新增且无有效卡片"兜底不会触发(屏内有卡片),会无限循环。
+        # 连续 3 次 dump 指纹一致即判定卡死,结束采集(已采数据已落库/CSV)。
+        _sig = hashlib.md5(xml_str.encode("utf-8")).hexdigest()
+        if _sig == last_screen_sig:
+            same_screen_count += 1
+        else:
+            same_screen_count = 0
+            last_screen_sig = _sig
+        if same_screen_count >= 2:
+            print("  [兜底] 连续3屏画面完全相同(列表被筛选重置/滚动失效),结束采集(结果已保存)")
+            break
 
         # 1a. 到底检测:评论列表底部出现"已折叠部分评价"/"看完啦"等提示
         if any(h in xml_str for h in END_HINTS):
