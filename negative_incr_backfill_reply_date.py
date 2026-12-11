@@ -250,17 +250,39 @@ def _reply_center(c, xml):
     return None
 
 
+def _content_center(c, h):
+    """取卡片正文节点中心坐标(兜底点击入口);失败或不在安全可视区返回 None。
+    正文节点是整卡可点击区域, 当回复节点点击不跳转时改点正文进入详情页。"""
+    cb = c.get("content_bounds")
+    if cb:
+        bx1, by1, bx2, by2 = cb
+        if bx2 > bx1 and by2 > by1:
+            cy = (by1 + by2) // 2
+            # 避开顶部筛选栏与底部工具栏(露出回复下滑后正文可能已顶出屏幕)
+            if cy < int(h * 0.12) or cy > h - 100:
+                return None
+            return (bx1 + bx2) // 2, cy
+    return None
+
+
 def extract_reply_date_by_tap(adb, w, h, c, xml):
-    """点目标卡片的商家回复节点进详情页, 耐心取回复日期。返回 (日期原始文本, 成功进过详情页)"""
-    center = _reply_center(c, xml)
-    if center is None:
-        print("    [回复] 卡片无回复坐标, 跳过")
-        return "", False
-    adb.tap(*center, human=False)
-    time.sleep(WAIT)
-    detail_xml = adb.dump_ui()
-    if not adb.detect_review_detail_page(detail_xml):
-        print("    [回复] 点击未进入详情页, 尝试恢复列表")
+    """点目标卡片的商家回复节点进详情页, 耐心取回复日期。返回 (日期原始文本, 成功进过详情页)
+    回复节点点击偶发不跳转(节点被底部栏遮挡/非独立可点区域), 此时改点评论正文兜底。"""
+    entered = False
+    detail_xml = ""
+    for label, center in (("回复", _reply_center(c, xml)),
+                          ("正文", _content_center(c, h))):
+        if center is None:
+            continue
+        adb.tap(*center, human=False)
+        time.sleep(WAIT)
+        detail_xml = adb.dump_ui()
+        if adb.detect_review_detail_page(detail_xml):
+            entered = True
+            break
+        print(f"    [{label}] 点击未进入详情页, 尝试其他入口")
+    if not entered:
+        print("    [回复] 所有入口均未进入详情页, 跳过")
         return "", False
     rd = adb.extract_merchant_reply_date(detail_xml)
     # 耐心触发懒加载: 点"点击重试" + 多次下滑
@@ -293,10 +315,14 @@ def _try_screen(adb, w, h, parser, cards, xml, username, review_date):
     c = _locate_target(cards, username, review_date)
     if c is None:
         return None
+    # 优先直接进详情页取日期(回复节点 -> 正文兜底)。不先做"露出"下滑,
+    # 否则正文可能被顶出可点击区域, 导致后续点击落到顶部筛选栏。
+    rd, entered = extract_reply_date_by_tap(adb, w, h, c, xml)
+    if entered:
+        return (rd, "ok") if rd else ("", "no_date")
     if not (c.get("merchant_reply") or "").strip():
         # 对齐主程序 3c2"商家回复缺失补救": 长文/多图把商家回复挤到屏底下方,
-        # 当前 dump 只看到卡片头部、没渲染出回复。此时在"列表页小幅下滑"把回复
-        # 露进屏幕再重新解析, 而不是直接判 no_reply(否则长评论卡的回复被漏判)。
+        # 当前 dump 只看到卡片头部、没渲染出回复。小幅下滑露出回复后重新定位再试。
         # 只对目标卡做, 不进详情页, 也不影响其它评论。
         revealed = False
         c2 = c
@@ -317,10 +343,9 @@ def _try_screen(adb, w, h, parser, cards, xml, username, review_date):
                 break
         if not revealed:
             return "", "no_reply"
-        c = c2
-    rd, _entered = extract_reply_date_by_tap(adb, w, h, c, xml)
-    if rd:
-        return rd, "ok"
+        rd, entered = extract_reply_date_by_tap(adb, w, h, c2, xml)
+        if entered:
+            return (rd, "ok") if rd else ("", "no_date")
     return "", "no_date"
 
 

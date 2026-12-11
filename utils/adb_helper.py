@@ -741,6 +741,13 @@ class ADBHelper:
                          # 位于顶部扫描带内且非噪声, 会被误当用户名(见 0523 zhoumiia 场景)
                          "正文"}
 
+    # 地域/身份标签(如"上海人"/"北京人"/"浙江人"/"上海本地人"), 非用户名
+    _REGION_TAG_PAT = re.compile(
+        r"^(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东"
+        r"|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏"
+        r"|宁夏|新疆|香港|澳门)(?:本地)?人$"
+    )
+
     def extract_detail_user(self, xml_str: str) -> str:
         """
         提取评论详情页顶部的评论者用户名(用于校验点进的是否目标评论)
@@ -766,6 +773,9 @@ class ADBHelper:
                 break  # 已超出顶部区域(节点按y升序),未找到用户名
             text = it["text"]
             if text in self._DETAIL_TOP_NOISE:
+                continue
+            # 地域/身份标签("上海人"等)非用户名
+            if self._REGION_TAG_PAT.match(text):
                 continue
             # 评分档位("很差/较差/很糟糕/好评"等)非用户名。
             # 直点回复节点进详情页时自动定位到回复区,屏幕顶部可能出现评分节点,
@@ -852,6 +862,9 @@ class ADBHelper:
                 break
             text = it["text"]
             if text in self._DETAIL_TOP_NOISE:
+                continue
+            # 地域/身份标签("上海人"等)非用户名
+            if self._REGION_TAG_PAT.match(text):
                 continue
             if "评论吧" in text or "说点什么" in text:
                 continue

@@ -489,7 +489,10 @@ def _pick_first_card(kw: str):
              "暂无", "为你推荐", "相关结果",
              # 结果页顶部营销横幅(非门店卡): 惊喜券/满减优惠条(如"满满300减24")
              # 无品牌词却 y 最小, 会被误当首卡点击无效, 必须排除
-             "惊喜券", "满减")
+             "惊喜券", "满减",
+             # 结果页浮层/广告(非门店卡): 红包/领券浮层(如"领取成功")会以 y 最小
+             # 排在门店卡前, 点击后跳到领券页导致找不到店铺
+             "领取成功", "立即领取", "去领取", "领取", "恭喜获得", "我知道了")
     # 优惠券横幅常在顶行(y最小)且文案多变(满300减24 / 满150减12 / 立减等), 逐个
     # 字面过滤不可靠, 用正则识别: 满/减/优惠券/券/立减 + 数字 组合的促销条。
     _PROMO_RE = re.compile(
@@ -515,6 +518,21 @@ def _pick_first_card(kw: str):
             continue
         cands.append(((y1, x1), (x1 + x2) // 2, cy, t, (x1, y1, x2, y2)))
     cands.sort()
+    # 只保留位于"大门店卡容器"内的候选文本: 门店卡容器高度通常 >120px、宽度接近屏宽;
+    # 顶部筛选tab容器仅 ~60px 高, 红包/领券浮层不在卡容器内。优先取卡内文本,
+    # 避免浮层广告(如"领取成功")抢在首卡前被选中。
+    _big_cards = []
+    for mm in re.finditer(
+            r'(?:text|content-desc)="gridView_item_wrapper"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
+        bx1, by1, bx2, by2 = map(int, mm.groups())
+        if (by2 - by1) >= 120 and (bx2 - bx1) >= int(w * 0.5):
+            _big_cards.append((bx1, by1, bx2, by2))
+    if _big_cards:
+        kept = [c for c in cands
+                if any(bx1 <= c[1] <= bx2 and by1 <= c[2] <= by2
+                       for (bx1, by1, bx2, by2) in _big_cards)]
+        if kept:
+            cands = kept
     # 小区/租房卡片排除: 搜索词含地名或小区名时(如『上海药房(报春一村店)』含小区名
     # 『报春一村』), 点评会把该『小区』卡片排在商户结果之前(见 040115 场景):
     #   y最小的是小区卡(『报春一村』/『4387元/月』/『小区』/『租房』/『二手房』),
@@ -563,7 +581,7 @@ def _card_tap_point(xml: str, cx: int, cy: int, text: str):
     解决首卡店名图片化/无 text 节点时评分小文本被当首卡点击失效的问题。"""
     cards = []
     for m in re.finditer(
-            r'text="gridView_item_wrapper"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
+            r'(?:text|content-desc)="gridView_item_wrapper"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
         x1, y1, x2, y2 = map(int, m.groups())
         cards.append((x1, y1, x2, y2))
     # 取包含目标点、面积最小的容器(最内层卡片), 该卡横跨整屏故 (x1+x2)//2≈屏中
@@ -664,40 +682,56 @@ def _is_suggest_page(xml: str) -> bool:
         return True
     return any(t in xml for t in _SUGGEST_FLAGS)
 
+def _is_result_page(xml: str) -> bool:
+    """是否已进入搜索结果页: 顶部同时出现『全部』与『商户』分类tab。
+    首页信息流(关注/上海/附近/热点)不含这两个tab, 用于避免转场期间误判提交成功。"""
+    return "全部" in xml and "商户" in xml
+
+
+def _tap_search_button_fallback() -> bool:
+    """点击搜索建议页右上角『搜索』按钮(比例坐标, 兼容不同分辨率)。
+    新版点评在建议页按回车会选中联想词并跳回首页信息流, 必须点按钮提交。"""
+    try:
+        adb.tap(int(w * 0.913), int(h * 0.109), human=False)
+        return True
+    except Exception:
+        return False
+
+
 def _submit_search() -> bool:
-    """点右上搜索按钮或回车，确认离开搜索建议页进入结果页。
-    兼容新版 WebView 结果页(无 SearchPagerListView)：以"不再停留在搜索建议页"
-    作为提交成功的判据；若仍在建议页(按钮未响应)则回车兜底重试。
+    """点右上搜索按钮或回车，确认进入搜索结果页。
+    兼容新版 WebView 结果页(无 SearchPagerListView)：以出现『全部/商户』分类tab
+    作为提交成功判据；转场期间页面可能是首页信息流, 不能仅凭"不在建议页"判定成功。
 
     关键: 搜索建议页输入框光标闪烁/联想下拉有持续动画, dump 无法 idle 而反复失败。
-    此时不能靠 dump 拿『搜索』按钮坐标——改为直接用回车(keyevent 66)提交: 回车在
-    联想页会选中匹配项/提交搜索, 不依赖 dump 即可离开建议页。"""
+    此时原逻辑用回车(keyevent 66)兜底; 但新版点评回车会选中联想词跳回首页信息流,
+    因此 dump 失败时改为点击右上角『搜索』按钮(比例坐标)提交。"""
     btn = None
     try:
         xml = _dump(tries=2, inner=1)  # 搜索建议页无动画, 快速失败即可
         # 找y<15%、文本含'搜索'、最靠右节点（右上搜索按钮）
-        found = False
         for b in adb.find_elements_by_text(xml, "搜索"):
             cx, cy = _center(b)
             if cy < int(h * 0.15) and (btn is None or cx > btn[0]):
                 btn = (cx, cy)
-        found = btn is not None
     except RuntimeError:
-        found = False  # dump 失败(光标/联想动画) -> 直接用回车提交
-    if found:
+        btn = None  # dump 失败(光标/联想动画) -> 用坐标点搜索按钮
+    if btn is not None:
         adb.tap(btn[0], btn[1], human=False)
     else:
-        adb.shell("input keyevent 66")
-    time.sleep(0.6)  # 点搜索后等结果页转场; _ensure_dumpable 已在失败时滑动重试, 无需长等
-    for _ in range(3):
+        _tap_search_button_fallback()
+    time.sleep(1.5)  # 结果页转场需要时间, 过短会停在首页信息流导致后续取卡失败
+    for _ in range(4):
         try:
             xml = _ensure_dumpable()  # 结果页光标闪烁/动画会挂起 dump, 下滑失焦恢复
         except RuntimeError:
+            time.sleep(0.8)
             continue
-        if not _is_suggest_page(xml):
-            return True  # 已离开建议页 → 结果页(原生或新版 WebView 均可)
-        adb.shell("input keyevent 66")  # 仍在建议页 → 回车兜底再提交
-        time.sleep(0.6)
+        if _is_result_page(xml):
+            return True
+        # 仍在建议页或转场到了首页信息流: 再点一次搜索按钮提交
+        _tap_search_button_fallback()
+        time.sleep(1.2)
     return False
 
 def _is_review_list(xml: str) -> bool:

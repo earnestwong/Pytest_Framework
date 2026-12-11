@@ -49,8 +49,17 @@ class ReviewParser:
         "查看全部", "顶部查看全部",
         "搜索栏", "返回", "收藏", "分享", "更多",
         "搜索评价内容",  # 列表页顶部搜索框占位文本(易被误认作用户名)
+        "关注的人",  # 卡片头部标签(易被误认作用户名)
+        "常用",  # 卡片头部标签(易被误认作用户名)
         "gridView_item_wrapper",
     }
+
+    # 用户名列对齐容差(px): 用户名与日期同处左侧一列(x≈114), 位置/身份标签
+    # 如"上海人"在右侧(x≈297), 不能作为用户名候选
+    USER_COL_TOL = 60
+    # 卡片头部垂直带(px): 用户名/签名/标签位于日期上方或下方一小段距离内,
+    # 超出该范围视为上一张卡片的正文/回复, 不再向上回溯
+    HEADER_GAP = 60
 
     # UI 噪声正则(匹配"正文N"、"共N条回复"、"图片N"、"X条评论"、菜单(N) 等)
     UI_NOISE_PAT = re.compile(
@@ -59,6 +68,12 @@ class ReviewParser:
         r"|^(菜单|优惠|推荐菜|评价)\s*\(\d+\)$"
         r"|^吃过[\u4e00-\u9fa5]{0,8}\d+次[\u4e00-\u9fa5]{0,8}$"  # 消费次数标签(如"吃过本店3次"/"吃过53次本帮江浙菜",易被误认作用户名)
         r"|^\d+.*?语音$|^语音.*?\d+$"  # 数字+语音混合标签(如'59"语音'/'59语音',图片/语音节点content-desc,易被误认作用户名)
+        # 分项评分行(如"口味1.5 环境1.5 服务2.5"/"口味:2.5"), 长度近20会被误当用户名,
+        # 且其后紧跟总评分会被边界逻辑误判为下一张卡片, 导致正片内容丢失
+        r"|^(?:(?:口味|环境|服务)\s*[:：]?\s*\d+(?:\.\d+)?\s*)+$"
+        # 地域/身份标签(如"上海人"/"北京人"/"浙江人"/"上海本地人"), 位于用户名右侧,
+        # 用户名节点不在屏内时易被回扫误取, 必须排除
+        r"|^(?:北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|宁夏|新疆|香港|澳门)(?:本地)?人$"
     )
 
     def parse(self, text_items: List[Dict]) -> List[Dict]:
@@ -113,18 +128,34 @@ class ReviewParser:
                     self.leading_content_items.append(valid[i])
 
         # 第3步:按日期锚点切分并解析每张卡片
-        # 注意:MuMu 顺序下「用户名→日期」,下一张的用户名会落在当前卡片范围内,
-        # 需检查下一日期锚点前一节点是否为用户名候选,若是则本张 end_idx 前移一位,
-        # 把该用户名留给下一张卡片,避免吞进当前 content
+        # 注意:MuMu 顺序下「用户名→[位置标签/签名]→日期」,下一张的头部节点会落在
+        # 当前卡片范围内,需把整组头部节点(用户名 + 标签/签名)留给下一张卡片,
+        # 避免吞进当前 content
         cards = []
         for k, d_idx in enumerate(date_idxs):
             end_idx = date_idxs[k + 1] if k + 1 < len(date_idxs) else len(valid)
-            # 若下一张日期前一个节点是用户名候选,把它留给下一张
             if k + 1 < len(date_idxs):
                 next_d = date_idxs[k + 1]
-                if (next_d - 1 > d_idx
-                        and self._is_username_candidate(valid[next_d - 1]["text"])):
-                    end_idx = next_d - 1
+                next_item = valid[next_d]
+                cut = next_d
+                # 从日期向上回看卡片头部(最多3个节点): 跳过签名/标签, 找到与日期同列的用户名
+                for back in range(1, min(4, next_d - d_idx)):
+                    idx = next_d - back
+                    item = valid[idx]
+                    if not self._near_date_header(item, next_item):
+                        break
+                    if self._is_username_candidate(item["text"]):
+                        if self._aligned_with_date(item, next_item):
+                            cut = idx
+                        # 右侧位置/身份标签(如"上海人")不对齐, 继续向上找真实用户名
+                        continue
+                    if (item["text"] in self.UI_NOISE
+                            or self.USER_SIG_PAT.match(item["text"])
+                            or self.UI_NOISE_PAT.match(item["text"])):
+                        continue
+                    break
+                if cut > d_idx:
+                    end_idx = cut
             card = self._parse_one_card(valid, d_idx, end_idx, k > 0)
             if card:
                 cards.append(card)
@@ -155,6 +186,22 @@ class ReviewParser:
             return False
         return True
 
+    def _near_date_header(self, item: Dict, date_item: Dict) -> bool:
+        """节点是否位于日期锚点附近的卡片头部带内(上方或下方 HEADER_GAP 内)"""
+        b = item.get("bounds") or []
+        db = date_item.get("bounds") or []
+        if len(b) != 4 or len(db) != 4:
+            return True  # 无坐标信息时不做限制, 保持向后兼容
+        return b[3] >= db[1] - self.HEADER_GAP and b[1] <= db[3] + self.HEADER_GAP
+
+    def _aligned_with_date(self, item: Dict, date_item: Dict) -> bool:
+        """节点左边界是否与日期同一列(用户名所在列), 用于排除右侧位置/身份标签"""
+        b = item.get("bounds") or []
+        db = date_item.get("bounds") or []
+        if len(b) != 4 or len(db) != 4:
+            return True  # 无坐标信息时不做限制
+        return abs(b[0] - db[0]) <= self.USER_COL_TOL
+
     def _parse_one_card(self, items: List[Dict], d_idx: int, end_idx: int,
                         has_prev_card: bool) -> Optional[Dict]:
         """
@@ -173,29 +220,40 @@ class ReviewParser:
 
         # 1. 找用户名:
         #   真机顺序:日期 → 用户名(取 d_idx+1)
-        #   MuMu 顺序:用户名 → [头像/签名] → 日期(日期前可能隔头像等噪声节点)
+        #   MuMu 顺序:用户名 → [头像/位置标签/签名] → 日期
         #   日期后可能紧跟评价标签(如"外卖评价"/"打卡后评价")而非用户名,需跳过
-        #   注意:用户名一定在评分之前,遇到评分/内容即停止向后扫描
+        #   注意:用户名与日期同列(x≈114),右侧位置标签(如"上海人")必须排除
         user_idx = -1
+        date_item = items[d_idx]
         # 真机:日期后扫描最多3个节点,只跳过评价标签/签名噪声,找第一个用户名候选
         for look in range(1, min(4, end_idx - d_idx)):
-            cand_text = items[d_idx + look]["text"]
+            cand_item = items[d_idx + look]
+            cand_text = cand_item["text"]
             if self._is_username_candidate(cand_text):
-                user_idx = d_idx + look
-                card["user"] = cand_text
-                break
+                if self._aligned_with_date(cand_item, date_item):
+                    user_idx = d_idx + look
+                    card["user"] = cand_text
+                    break
+                # 右侧位置/身份标签, 继续向后找真实用户名
+                continue
             # 只跳过评价标签("外卖评价"等)和签名;评分/人均/内容都是用户名之后的东西,停止
             if cand_text in self.UI_NOISE or self.USER_SIG_PAT.match(cand_text):
                 continue
             break
         if user_idx < 0:
-            # MuMu:向前扫描(最多3个节点),跳过头像/签名等噪声,找用户名候选
+            # MuMu:向前扫描(最多3个节点),跳过头像/签名/位置标签,找用户名候选
             for back in range(1, min(4, d_idx + 1)):
-                prev_text = items[d_idx - back]["text"]
-                if self._is_username_candidate(prev_text):
-                    user_idx = d_idx - back
-                    card["user"] = prev_text
+                prev_item = items[d_idx - back]
+                prev_text = prev_item["text"]
+                if not self._near_date_header(prev_item, date_item):
                     break
+                if self._is_username_candidate(prev_text):
+                    if self._aligned_with_date(prev_item, date_item):
+                        user_idx = d_idx - back
+                        card["user"] = prev_text
+                        break
+                    # 右侧位置/身份标签(如"上海人"),继续向上找真实用户名
+                    continue
                 # 遇到头像/签名等可跳过的噪声,继续向前
                 if (prev_text in self.UI_NOISE
                         or self.USER_SIG_PAT.match(prev_text)
